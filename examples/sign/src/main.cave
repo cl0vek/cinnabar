@@ -1,0 +1,321 @@
+// sign — Ed25519 signatures with OpenSSL-compatible PEM keys.
+//
+//     sign keygen KEY.pem PUB.pem       write a new private key and its public key
+//     sign public KEY.pem PUB.pem       write the public key of a private key
+//     sign sign KEY.pem FILE SIG        write the 64-byte signature of FILE
+//     sign verify PUB.pem FILE SIG      check a signature; exit 0 when valid
+//
+// Keys are PEM files in the forms OpenSSL uses for Ed25519: PKCS#8
+// ("BEGIN PRIVATE KEY", the 32-byte seed) and SubjectPublicKeyInfo ("BEGIN
+// PUBLIC KEY"). So `openssl genpkey -algorithm ed25519` makes a key this tool
+// reads, and `openssl pkeyutl -verify -pubin -inkey PUB.pem -rawin -in FILE
+// -sigfile SIG` checks its signatures. A signature file holds the raw 64
+// bytes, as `openssl pkeyutl -sign -rawin` writes it.
+//
+// Exit status: 0 on success (a valid signature for `verify`), 1 for an
+// invalid signature or a file that cannot be read, written or parsed, 2 for
+// a usage error. Note: the private key file is created with the default
+// permissions; restrict them yourself (`chmod 600`).
+
+fn say(msg: &str) {
+    let w = fs::write_str(2, msg)
+}
+
+fn arg(i: i32) -> bytes {
+    var b: bytes = seq_new()
+    let g = args::get(i, &mut b)
+    return b
+}
+
+fn write_file(path: &bytes, data: &[u8]) -> bool {
+    match fs::create_or_truncate_bytes(path) {
+        Ok(f) => {
+            let fd = fs::into_fd(f)
+            let ok = fs::write_all(fd, data)
+            let c = fs::close_fd(fd)
+            return ok && c == 0
+        }
+        Err(e) => { return false }
+    }
+}
+
+// ---- base64 (RFC 4648) for PEM ----
+
+fn b64_char(v: i32) -> u8 {
+    if v < 26 {
+        return (65 + v) as u8
+    }
+    if v < 52 {
+        return (71 + v) as u8
+    }
+    if v < 62 {
+        return (v - 4) as u8
+    }
+    if v == 62 {
+        return '+'
+    }
+    return '/'
+}
+
+fn b64_value(c: u8) -> i32 {
+    if c >= 'A' && c <= 'Z' {
+        return (c - 'A') as i32
+    }
+    if c >= 'a' && c <= 'z' {
+        return (c - 'a') as i32 + 26
+    }
+    if c >= '0' && c <= '9' {
+        return (c - '0') as i32 + 52
+    }
+    if c == '+' {
+        return 62
+    }
+    if c == '/' {
+        return 63
+    }
+    return -1
+}
+
+fn b64_encode(data: &[u8], out: &mut bytes) {
+    var i = 0
+    let n = len(data)
+    while i < n {
+        let b0 = data[i] as i32
+        var b1 = 0
+        var b2 = 0
+        if i + 1 < n {
+            b1 = data[i + 1] as i32
+        }
+        if i + 2 < n {
+            b2 = data[i + 2] as i32
+        }
+        push(out, b64_char(b0 >> 2))
+        push(out, b64_char(((b0 & 3) << 4) | (b1 >> 4)))
+        if i + 1 < n {
+            push(out, b64_char(((b1 & 15) << 2) | (b2 >> 6)))
+        } else {
+            push(out, '=')
+        }
+        if i + 2 < n {
+            push(out, b64_char(b2 & 63))
+        } else {
+            push(out, '=')
+        }
+        i += 3
+    }
+}
+
+// Decodes the base64 characters in `text`, skipping whitespace and stopping
+// at '='. False on any other character.
+fn b64_decode(text: &[u8], out: &mut bytes) -> bool {
+    var acc = 0
+    var bits = 0
+    for c in text {
+        if c == '=' {
+            return true
+        }
+        if c == '\n' || c == '\r' || c == ' ' || c == '\t' {
+            continue
+        }
+        let v = b64_value(c)
+        if v < 0 {
+            return false
+        }
+        acc = ((acc << 6) | v) & 16777215
+        bits += 6
+        if bits >= 8 {
+            bits -= 8
+            push(out, ((acc >> bits) & 255) as u8)
+        }
+    }
+    return true
+}
+
+// ---- PEM and the two DER structures ----
+
+// The fixed DER prefixes of an Ed25519 PKCS#8 private key (RFC 8410) and of
+// its SubjectPublicKeyInfo; the 32 key bytes follow each.
+fn private_prefix() -> bytes {
+    var b: bytes = seq_new()
+    let r = cinnabar::hex_decode(&std::bytes_from_str("302e020100300506032b657004220420"), &mut b)
+    return b
+}
+
+fn public_prefix() -> bytes {
+    var b: bytes = seq_new()
+    let r = cinnabar::hex_decode(&std::bytes_from_str("302a300506032b6570032100"), &mut b)
+    return b
+}
+
+fn pem(label: &str, der: &bytes) -> bytes {
+    var out: bytes = seq_new()
+    std::append_str(&mut out, "-----BEGIN ")
+    std::append_str(&mut out, label)
+    std::append_str(&mut out, "-----\n")
+    b64_encode(der, &mut out)
+    std::append_str(&mut out, "\n-----END ")
+    std::append_str(&mut out, label)
+    std::append_str(&mut out, "-----\n")
+    return out
+}
+
+// The 32 key bytes of a PEM file whose DER is `prefix` followed by them.
+fn read_pem_key(path: &bytes, prefix: &bytes, out: &mut bytes) -> bool {
+    match fs::read_all_bytes(path) {
+        Ok(text) => {
+            let start = std::bytes_find_str(&text, "-----\n", 0)
+            if start < 0 {
+                return false
+            }
+            let end = std::bytes_find_str(&text, "-----END", start + 6)
+            if end < 0 {
+                return false
+            }
+            var der: bytes = seq_new()
+            if !b64_decode(text[start + 6:end], &mut der) {
+                return false
+            }
+            let p = len(prefix)
+            if len(der) != p + 32 || !std::bytes_eq(der[0:p], prefix) {
+                return false
+            }
+            std::append_byte_slice(out, der[p:p + 32])
+            cinnabar::zeroize(&mut der)
+            return true
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn write_public(sk: &cinnabar::SigningKey, path: &bytes) -> bool {
+    var der = public_prefix()
+    cinnabar::ed25519_public(sk, &mut der)
+    let text = pem("PUBLIC KEY", &der)
+    return write_file(path, &text)
+}
+
+fn usage() -> i32 {
+    say("usage: sign keygen KEY.pem PUB.pem\n       sign public KEY.pem PUB.pem\n       sign sign KEY.pem FILE SIG\n       sign verify PUB.pem FILE SIG\n")
+    return 2
+}
+
+fn main() -> i32 {
+    let n = args::count()
+    if n < 4 {
+        return usage()
+    }
+    let cmd = arg(1)
+    if std::bytes_eq_str(&cmd, "keygen") && n == 4 {
+        match cinnabar::ed25519_generate() {
+            Ok(k) => {
+                var sk = k
+                var der = private_prefix()
+                cinnabar::ed25519_seed(&sk, &mut der)
+                var text = pem("PRIVATE KEY", &der)
+                let ok = write_file(&arg(2), &text) && write_public(&sk, &arg(3))
+                cinnabar::zeroize(&mut der)
+                cinnabar::zeroize(&mut text)
+                cinnabar::zeroize_signing_key(&mut sk)
+                if !ok {
+                    say("sign: cannot write the key files\n")
+                    return 1
+                }
+                return 0
+            }
+            Err(e) => {
+                say("sign: the system random source failed\n")
+                return 1
+            }
+        }
+    }
+    if std::bytes_eq_str(&cmd, "public") && n == 4 {
+        var seed: bytes = seq_new()
+        if !read_pem_key(&arg(2), &private_prefix(), &mut seed) {
+            say("sign: not an Ed25519 private key in PEM (PKCS#8) form\n")
+            return 1
+        }
+        match cinnabar::ed25519_from_seed(&seed) {
+            Ok(k) => {
+                var sk = k
+                cinnabar::zeroize(&mut seed)
+                let ok = write_public(&sk, &arg(3))
+                cinnabar::zeroize_signing_key(&mut sk)
+                if !ok {
+                    say("sign: cannot write the public key\n")
+                    return 1
+                }
+                return 0
+            }
+            Err(e) => { return 1 }
+        }
+    }
+    if n != 5 {
+        return usage()
+    }
+    let file = arg(3)
+    let sigpath = arg(4)
+    if std::bytes_eq_str(&cmd, "sign") {
+        var seed: bytes = seq_new()
+        if !read_pem_key(&arg(2), &private_prefix(), &mut seed) {
+            say("sign: not an Ed25519 private key in PEM (PKCS#8) form\n")
+            return 1
+        }
+        match fs::read_all_bytes(&file) {
+            Ok(msg) => {
+                match cinnabar::ed25519_from_seed(&seed) {
+                    Ok(k) => {
+                        var sk = k
+                        cinnabar::zeroize(&mut seed)
+                        var sig: bytes = seq_new()
+                        cinnabar::ed25519_sign(&sk, &msg, &mut sig)
+                        cinnabar::zeroize_signing_key(&mut sk)
+                        if !write_file(&sigpath, &sig) {
+                            say("sign: cannot write the signature\n")
+                            return 1
+                        }
+                        return 0
+                    }
+                    Err(e) => { return 1 }
+                }
+            }
+            Err(e) => {
+                say("sign: cannot read the file to sign\n")
+                return 1
+            }
+        }
+    }
+    if std::bytes_eq_str(&cmd, "verify") {
+        var public: bytes = seq_new()
+        if !read_pem_key(&arg(2), &public_prefix(), &mut public) {
+            say("sign: not an Ed25519 public key in PEM form\n")
+            return 1
+        }
+        match fs::read_all_bytes(&file) {
+            Ok(msg) => {
+                match fs::read_all_bytes(&sigpath) {
+                    Ok(sig) => {
+                        match cinnabar::ed25519_check(&public, &msg, &sig) {
+                            Ok(v) => {
+                                say("Signature Verified Successfully\n")
+                                return 0
+                            }
+                            Err(e) => {
+                                say("Signature Verification Failure\n")
+                                return 1
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        say("sign: cannot read the signature\n")
+                        return 1
+                    }
+                }
+            }
+            Err(e) => {
+                say("sign: cannot read the signed file\n")
+                return 1
+            }
+        }
+    }
+    return usage()
+}

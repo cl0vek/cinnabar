@@ -1,0 +1,205 @@
+// seal — encrypt and decrypt files with XChaCha20-Poly1305 under a key file.
+//
+//     seal keygen KEYFILE           write a new random 256-bit key (64 hex digits)
+//     seal seal KEYFILE IN OUT      encrypt IN into OUT
+//     seal open KEYFILE IN OUT      check and decrypt IN into OUT
+//
+// A key file holds the 32 key bytes either raw or as 64 hexadecimal digits
+// (surrounding whitespace is ignored). A sealed file is
+//
+//     "CNS1" | 24-byte random nonce | ciphertext | 16-byte tag
+//
+// with the four magic bytes as the associated data, so the format is
+// authenticated too. Any XChaCha20-Poly1305 implementation opens it (see the
+// README for a Python one). `open` writes nothing unless the tag is valid.
+//
+// Whole files are held in memory. Exit status: 0 on success, 1 when a file
+// cannot be read or written or a sealed file does not authenticate, 2 for a
+// usage error.
+
+use std::Result
+use cinnabar::CinnabarError
+
+fn say(msg: &str) {
+    let w = fs::write_str(2, msg)
+}
+
+fn arg(i: i32) -> bytes {
+    var b: bytes = seq_new()
+    let g = args::get(i, &mut b)
+    return b
+}
+
+fn write_file(path: &bytes, data: &[u8]) -> bool {
+    match fs::create_or_truncate_bytes(path) {
+        Ok(f) => {
+            let fd = fs::into_fd(f)
+            let ok = fs::write_all(fd, data)
+            let c = fs::close_fd(fd)
+            return ok && c == 0
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn is_space(c: u8) -> bool {
+    return c == ' ' || c == '\n' || c == '\r' || c == '\t'
+}
+
+// The key in a key file: 32 raw bytes, or 64 hex digits with optional
+// surrounding whitespace.
+fn load_key(path: &bytes) -> Result<cinnabar::Key, CinnabarError> {
+    match fs::read_all_bytes(path) {
+        Ok(data) => {
+            if len(data) == 32 {
+                return cinnabar::key_from(&data)
+            }
+            var s = 0
+            var e = len(data)
+            while s < e && is_space(data[s]) {
+                s += 1
+            }
+            while e > s && is_space(data[e - 1]) {
+                e -= 1
+            }
+            var raw: bytes = seq_new()
+            let n = cinnabar::hex_decode(data[s:e], &mut raw)?
+            let k = cinnabar::key_from(&raw)
+            cinnabar::zeroize(&mut raw)
+            return k
+        }
+        Err(e) => { return Result::Err(CinnabarError::KeyLength) }
+    }
+}
+
+fn keygen(path: &bytes) -> i32 {
+    var raw: bytes = seq_new()
+    match cinnabar::random_bytes(32, &mut raw) {
+        Ok(n) => {}
+        Err(e) => {
+            say("seal: the system random source failed\n")
+            return 1
+        }
+    }
+    var text: bytes = seq_new()
+    cinnabar::append_hex(&mut text, &raw)
+    push(text, '\n')
+    cinnabar::zeroize(&mut raw)
+    let ok = write_file(path, &text)
+    cinnabar::zeroize(&mut text)
+    if !ok {
+        say("seal: cannot write the key file\n")
+        return 1
+    }
+    return 0
+}
+
+fn magic() -> bytes {
+    return std::bytes_from_str("CNS1")
+}
+
+fn seal_file(key: &cinnabar::Key, input: &bytes, output: &bytes) -> i32 {
+    match fs::read_all_bytes(input) {
+        Ok(msg) => {
+            match cinnabar::xnonce_random() {
+                Ok(n) => {
+                    let m = magic()
+                    var out = std::clone_bytes(&m)
+                    cinnabar::xnonce_bytes(&n, &mut out)
+                    match cinnabar::xchacha20poly1305_seal(key, &n, &m, &msg, &mut out) {
+                        Ok(c) => {}
+                        Err(e) => { return 1 }
+                    }
+                    if !write_file(output, &out) {
+                        say("seal: cannot write the output file\n")
+                        return 1
+                    }
+                    return 0
+                }
+                Err(e) => {
+                    say("seal: the system random source failed\n")
+                    return 1
+                }
+            }
+        }
+        Err(e) => {
+            say("seal: cannot read the input file\n")
+            return 1
+        }
+    }
+}
+
+fn open_file(key: &cinnabar::Key, input: &bytes, output: &bytes) -> i32 {
+    match fs::read_all_bytes(input) {
+        Ok(data) => {
+            let m = magic()
+            if len(data) < 4 + 24 + 16 || !std::bytes_eq(data[0:4], &m) {
+                say("seal: not a sealed file\n")
+                return 1
+            }
+            match cinnabar::xnonce_from(data[4:28]) {
+                Ok(n) => {
+                    var plain: bytes = seq_new()
+                    match cinnabar::xchacha20poly1305_open(key, &n, &m, data[28:len(data)], &mut plain) {
+                        Ok(c) => {}
+                        Err(e) => {
+                            say("seal: authentication failed: wrong key, or the file was changed\n")
+                            return 1
+                        }
+                    }
+                    let ok = write_file(output, &plain)
+                    cinnabar::zeroize(&mut plain)
+                    if !ok {
+                        say("seal: cannot write the output file\n")
+                        return 1
+                    }
+                    return 0
+                }
+                Err(e) => { return 1 }
+            }
+        }
+        Err(e) => {
+            say("seal: cannot read the input file\n")
+            return 1
+        }
+    }
+}
+
+fn usage() -> i32 {
+    say("usage: seal keygen KEYFILE\n       seal seal KEYFILE IN OUT\n       seal open KEYFILE IN OUT\n")
+    return 2
+}
+
+fn main() -> i32 {
+    let n = args::count()
+    if n < 3 {
+        return usage()
+    }
+    let cmd = arg(1)
+    let keyfile = arg(2)
+    if std::bytes_eq_str(&cmd, "keygen") && n == 3 {
+        return keygen(&keyfile)
+    }
+    if n != 5 || !(std::bytes_eq_str(&cmd, "seal") || std::bytes_eq_str(&cmd, "open")) {
+        return usage()
+    }
+    let input = arg(3)
+    let output = arg(4)
+    match load_key(&keyfile) {
+        Ok(k) => {
+            var key = k
+            var status = 0
+            if std::bytes_eq_str(&cmd, "seal") {
+                status = seal_file(&key, &input, &output)
+            } else {
+                status = open_file(&key, &input, &output)
+            }
+            cinnabar::zeroize_key(&mut key)
+            return status
+        }
+        Err(e) => {
+            say("seal: the key file must hold 32 bytes, raw or as 64 hex digits\n")
+            return 1
+        }
+    }
+}

@@ -1,0 +1,13 @@
+name:cinnabar
+version:0.1.0
+description:Unaudited modern cryptography in pure Cave: ChaCha20-Poly1305, XChaCha20-Poly1305, bitsliced AES-GCM and AES-CTR, X25519 and Ed25519, with constant-time comparison and typed errors.
+license:MIT OR Apache-2.0
+category:cryptography
+keyword:chacha20
+keyword:poly1305
+keyword:xchacha20
+keyword:aes-gcm
+keyword:x25519
+keyword:ed25519
+keyword:aead
+keyword:signatures
